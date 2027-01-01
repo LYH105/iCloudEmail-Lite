@@ -7,6 +7,7 @@ import {
   filterRemovedAccountMail,
   forgetAccountMail,
   peekMailCache,
+  readMailCache,
   writeMailCache,
 } from '../src/features/mail/mailCacheStore';
 import type { LibraryMessage } from '../src/types';
@@ -49,8 +50,13 @@ test('deleting one account purges every window, preserves other mail, and reject
   });
 
   const namespace = getApiCacheNamespace();
+  const completeThrough = Date.now() - 300_000;
   const put = (minutes: string, messages: LibraryMessage[]) =>
-    writeMailCache(minutes, { loadedAt: Date.now(), messages });
+    writeMailCache(minutes, {
+      loadedAt: Date.now(),
+      completeThrough: minutes === '4320' ? null : completeThrough,
+      messages,
+    });
   const keep = message('keep');
   const removed = message('removed');
   await put('1440', [removed, keep]);
@@ -80,7 +86,7 @@ test('deleting one account purges every window, preserves other mail, and reject
   });
   t.after(() => db.close());
   const windows = await new Promise<
-    { namespace: string; windowMinutes: string; messages: LibraryMessage[] }[]
+    { namespace: string; windowMinutes: string; messages: LibraryMessage[]; completeThrough: number | null }[]
   >((resolve, reject) => {
     const read = db.transaction('windows').objectStore('windows').getAll();
     read.onsuccess = () => resolve(read.result);
@@ -89,5 +95,32 @@ test('deleting one account purges every window, preserves other mail, and reject
   assert.deepEqual(windows.find((w) => w.namespace === other)?.messages, [removed]);
   const own = windows.filter((w) => w.namespace === namespace);
   assert.equal(own.length, 4);
-  for (const entry of own) assert.deepEqual(entry.messages, entry.windowMinutes === '4320' ? [] : [keep]);
+  for (const entry of own) {
+    assert.deepEqual(entry.messages, entry.windowMinutes === '4320' ? [] : [keep]);
+    assert.equal(entry.completeThrough, entry.windowMinutes === '4320' ? null : completeThrough);
+  }
+
+  // Seed records directly in the synthetic IndexedDB, as if restored after
+  // a restart. Legacy records carry no confirmed watermark.
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction('windows', 'readwrite');
+    for (const [windowMinutes, coverage] of [
+      ['720', {}],
+      ['2880', { completeThrough }],
+    ] as const) {
+      tx.objectStore('windows').put({
+        key: `${namespace}:${windowMinutes}`,
+        namespace,
+        windowMinutes,
+        loadedAt: Date.now(),
+        accessedAt: Date.now(),
+        messages: [keep],
+        ...coverage,
+      });
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+  assert.equal((await readMailCache('720'))?.completeThrough, null);
+  assert.equal((await readMailCache('2880'))?.completeThrough, completeThrough);
 });

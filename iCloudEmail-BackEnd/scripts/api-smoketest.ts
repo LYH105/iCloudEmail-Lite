@@ -65,6 +65,16 @@ const authH = { authorization: `Bearer ${fullKey}` };
 res = await app.inject({ method: 'GET', url: '/api/accounts', headers: authH });
 check('GET /api/accounts with key → 200 empty', res.statusCode === 200 && res.json().accounts.length === 0);
 
+// Aggregate refresh status is additive; an empty local account list needs no IMAP connection.
+res = await app.inject({ method: 'GET', url: '/api/aliases/mail-library', headers: authH });
+check(
+  'mail library returns explicit refresh status with no accounts',
+  res.statusCode === 200 &&
+    res.json().messages.length === 0 &&
+    res.json().attemptedAccounts === 0 &&
+    res.json().failedAccounts === 0,
+);
+
 // Unknown account id → 404 (does not launch a browser)
 res = await app.inject({ method: 'GET', url: '/api/accounts/does-not-exist', headers: authH });
 check('GET unknown account → 404', res.statusCode === 404);
