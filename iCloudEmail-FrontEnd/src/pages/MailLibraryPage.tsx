@@ -1,8 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { api, CLEAR_PRIVATE_CACHE_EVENT } from '../api';
+import { api, CLEAR_PRIVATE_CACHE_EVENT, getApiCacheNamespace } from '../api';
 import type { AccountPublic, LibraryMessage } from '../types';
 import { mailMessageKey, mergeMailMessages } from '../features/mail/mailCacheLogic';
-import { peekMailCache, readMailCache, writeMailCache } from '../features/mail/mailCacheStore';
+import {
+  ACCOUNT_MAIL_REMOVED_EVENT,
+  filterRemovedAccountMail,
+  type AccountMailRemoval,
+  isMailAccountRemoved,
+  peekMailCache,
+  readMailCache,
+  writeMailCache,
+} from '../features/mail/mailCacheStore';
 import {
   Button,
   EmailViewer,
@@ -42,6 +50,11 @@ let lastWindow: string = DEFAULT_WINDOW;
 let accountCache: AccountPublic[] = [];
 
 if (typeof window !== 'undefined') {
+  window.addEventListener(ACCOUNT_MAIL_REMOVED_EVENT, (event) => {
+    const { accountId, namespace } = (event as CustomEvent<AccountMailRemoval>).detail;
+    if (namespace !== getApiCacheNamespace()) return;
+    accountCache = accountCache.filter((account) => account.id !== accountId);
+  });
   window.addEventListener(CLEAR_PRIVATE_CACHE_EVENT, () => {
     accountCache = [];
     lastWindow = DEFAULT_WINDOW;
@@ -88,6 +101,7 @@ export function MailLibraryPage() {
         activeRequestRef.current.controller.abort();
         activeRequestRef.current = null;
       }
+      const namespace = getApiCacheNamespace();
       const cached = peekMailCache(minutes);
       const lastPulledAt = cached?.loadedAt ?? NaN;
       const span =
@@ -107,14 +121,20 @@ export function MailLibraryPage() {
         // the IMAP round-trip takes a while, the next overlap safely covers it.
         const requestedAt = Date.now();
         const result = await api.mailLibrary(Math.max(1, span), { signal: controller.signal });
-        const next = mergeMailMessages(cached?.messages ?? [], result.messages, Number(minutes), requestedAt);
+        if (controller.signal.aborted || seq !== seqRef.current || namespace !== getApiCacheNamespace())
+          return;
+        const next = filterRemovedAccountMail(
+          namespace,
+          mergeMailMessages(cached?.messages ?? [], result.messages, Number(minutes), requestedAt),
+        );
         await writeMailCache(minutes, { messages: next, loadedAt: requestedAt });
-        if (seq !== seqRef.current) return;
+        if (seq !== seqRef.current || namespace !== getApiCacheNamespace()) return;
         setMessages(next);
         setLoadedAt(requestedAt);
         setError('');
       } catch (requestError) {
-        if (controller.signal.aborted || seq !== seqRef.current) return;
+        if (controller.signal.aborted || seq !== seqRef.current || namespace !== getApiCacheNamespace())
+          return;
         const message = errorMessage(requestError);
         setError(message);
         if (!opts.silent) toastRef.current.error(message);
@@ -130,12 +150,13 @@ export function MailLibraryPage() {
   useEffect(() => {
     if (accountCache.length > 0) return;
     let cancelled = false;
+    const namespace = getApiCacheNamespace();
     api
       .listAccounts()
       .then((r) => {
-        if (cancelled) return;
-        accountCache = r.accounts;
-        setAccounts(r.accounts);
+        if (cancelled || namespace !== getApiCacheNamespace()) return;
+        accountCache = r.accounts.filter((account) => !isMailAccountRemoved(account.id, namespace));
+        setAccounts(accountCache);
       })
       .catch(() => {
         // Only affects the account tag; the mail list stands on its own.
@@ -164,8 +185,9 @@ export function MailLibraryPage() {
     setRestoring(!memory);
 
     const seq = ++seqRef.current;
+    const namespace = getApiCacheNamespace();
     void readMailCache(sinceMinutes).then((hit) => {
-      if (seq !== seqRef.current) return;
+      if (seq !== seqRef.current || namespace !== getApiCacheNamespace()) return;
       setRestoring(false);
       if (hit) {
         setMessages(hit.messages);
@@ -187,20 +209,35 @@ export function MailLibraryPage() {
   );
 
   useEffect(() => {
-    const clearVisibleState = () => {
+    const cancelPending = () => {
       seqRef.current += 1;
       activeRequestRef.current?.controller.abort();
       activeRequestRef.current = null;
       setLoading(false);
       setRestoring(false);
+    };
+    const clearVisibleState = () => {
+      cancelPending();
       setMessages([]);
       setAccounts([]);
       setLoadedAt(null);
       setError('');
       setViewMsg(null);
     };
+    const forgetVisibleAccount = (event: Event) => {
+      const { accountId, namespace } = (event as CustomEvent<AccountMailRemoval>).detail;
+      if (namespace !== getApiCacheNamespace()) return;
+      cancelPending();
+      setMessages((rows) => rows.filter((row) => row.accountId !== accountId));
+      setAccounts((rows) => rows.filter((row) => row.id !== accountId));
+      setViewMsg((open) => (open?.accountId === accountId ? null : open));
+    };
     window.addEventListener(CLEAR_PRIVATE_CACHE_EVENT, clearVisibleState);
-    return () => window.removeEventListener(CLEAR_PRIVATE_CACHE_EVENT, clearVisibleState);
+    window.addEventListener(ACCOUNT_MAIL_REMOVED_EVENT, forgetVisibleAccount);
+    return () => {
+      window.removeEventListener(CLEAR_PRIVATE_CACHE_EVENT, clearVisibleState);
+      window.removeEventListener(ACCOUNT_MAIL_REMOVED_EVENT, forgetVisibleAccount);
+    };
   }, []);
 
   useEffect(() => {
