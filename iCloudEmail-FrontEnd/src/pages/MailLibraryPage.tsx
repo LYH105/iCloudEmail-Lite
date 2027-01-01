@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, CLEAR_PRIVATE_CACHE_EVENT, getApiCacheNamespace } from '../api';
 import type { AccountPublic, LibraryMessage } from '../types';
-import { mailMessageKey, mergeMailMessages } from '../features/mail/mailCacheLogic';
+import {
+  mailMessageKey,
+  mailRefreshCompletion,
+  mailRefreshSpan,
+  mergeMailMessages,
+} from '../features/mail/mailCacheLogic';
 import {
   ACCOUNT_MAIL_REMOVED_EVENT,
   filterRemovedAccountMail,
@@ -33,15 +38,12 @@ const WINDOWS = [
 
 const DEFAULT_WINDOW = '1440';
 const AUTO_REFRESH_MS = 30_000;
-// Overlap added to an incremental pull so a message that arrived while the
-// previous one was in flight can't slip through the gap.
-const INCREMENTAL_OVERLAP_MINUTES = 3;
 
 /**
  * Mail already pulled is kept in memory for instant tab switches and in
  * IndexedDB for application restarts. A full pull is a real IMAP round-trip
  * across every connected account, so returning to the tab only restores this
- * cache; refreshes merge in mail newer than the newest cached message.
+ * cache; refreshes merge mail from the last confirmed aggregate pull.
  *
  * Keyed by time window; the selected window and the account labels are
  * remembered the same way.
@@ -76,7 +78,9 @@ export function MailLibraryPage() {
   const [accounts, setAccounts] = useState<AccountPublic[]>(accountCache);
   const [loading, setLoading] = useState(false);
   const [restoring, setRestoring] = useState(() => !peekMailCache(lastWindow));
-  const [loadedAt, setLoadedAt] = useState<number | null>(() => peekMailCache(lastWindow)?.loadedAt ?? null);
+  const [completeThrough, setCompleteThrough] = useState<number | null>(
+    () => peekMailCache(lastWindow)?.completeThrough ?? null,
+  );
   const [error, setError] = useState('');
   const [query, setQuery] = useState('');
   const [onlyCodes, setOnlyCodes] = useState(false);
@@ -103,14 +107,8 @@ export function MailLibraryPage() {
       }
       const namespace = getApiCacheNamespace();
       const cached = peekMailCache(minutes);
-      const lastPulledAt = cached?.loadedAt ?? NaN;
-      const span =
-        opts.full || !Number.isFinite(lastPulledAt)
-          ? Number(minutes)
-          : Math.min(
-              Number(minutes),
-              Math.ceil((Date.now() - lastPulledAt) / 60_000) + INCREMENTAL_OVERLAP_MINUTES,
-            );
+      const previous = cached?.completeThrough ?? null;
+      const span = mailRefreshSpan(Number(minutes), opts.full ? null : previous);
 
       const seq = ++seqRef.current;
       const controller = new AbortController();
@@ -127,11 +125,19 @@ export function MailLibraryPage() {
           namespace,
           mergeMailMessages(cached?.messages ?? [], result.messages, Number(minutes), requestedAt),
         );
-        await writeMailCache(minutes, { messages: next, loadedAt: requestedAt });
+        const completion = mailRefreshCompletion(previous, requestedAt, result);
+        // A wholly failed pull cannot make an old cache look freshly retrieved.
+        const loadedAt =
+          completion.error && result.messages.length === 0 ? (cached?.loadedAt ?? requestedAt) : requestedAt;
+        await writeMailCache(minutes, {
+          messages: next,
+          loadedAt,
+          completeThrough: completion.completeThrough,
+        });
         if (seq !== seqRef.current || namespace !== getApiCacheNamespace()) return;
         setMessages(next);
-        setLoadedAt(requestedAt);
-        setError('');
+        setCompleteThrough(completion.completeThrough);
+        setError(completion.error);
       } catch (requestError) {
         if (controller.signal.aborted || seq !== seqRef.current || namespace !== getApiCacheNamespace())
           return;
@@ -180,7 +186,7 @@ export function MailLibraryPage() {
     setLoading(false);
     const memory = peekMailCache(sinceMinutes);
     setMessages(memory?.messages ?? []);
-    setLoadedAt(memory?.loadedAt ?? null);
+    setCompleteThrough(memory?.completeThrough ?? null);
     setError('');
     setRestoring(!memory);
 
@@ -191,7 +197,7 @@ export function MailLibraryPage() {
       setRestoring(false);
       if (hit) {
         setMessages(hit.messages);
-        setLoadedAt(hit.loadedAt);
+        setCompleteThrough(hit.completeThrough);
         void load(sinceMinutes, { silent: true });
         return;
       }
@@ -220,7 +226,7 @@ export function MailLibraryPage() {
       cancelPending();
       setMessages([]);
       setAccounts([]);
-      setLoadedAt(null);
+      setCompleteThrough(null);
       setError('');
       setViewMsg(null);
     };
@@ -256,14 +262,13 @@ export function MailLibraryPage() {
     };
   }, [auto, load, sinceMinutes]);
 
-  // Keep "更新于 X 分钟前" truthful while the tab sits open — it's the only
-  // signal that what's on screen came from the cache rather than a fresh pull.
+  // Keep the last confirmed account refresh timestamp current while the tab sits open.
   const [, tick] = useState(0);
   useEffect(() => {
-    if (!loadedAt) return;
+    if (!completeThrough) return;
     const timer = setInterval(() => tick((n) => n + 1), 30_000);
     return () => clearInterval(timer);
-  }, [loadedAt]);
+  }, [completeThrough]);
 
   const copy = async (text: string) => {
     try {
@@ -343,9 +348,9 @@ export function MailLibraryPage() {
           <Switch size="sm" checked={auto} onChange={() => setAuto(!auto)} label="每 30 秒自动刷新邮件" />
         </label>
         <div className="flex-1" />
-        {loadedAt && (
-          <span className="subtle text-[12px] whitespace-nowrap" title={formatDate(loadedAt)}>
-            更新于 {formatRelative(loadedAt)}
+        {completeThrough && (
+          <span className="subtle text-[12px] whitespace-nowrap" title={formatDate(completeThrough)}>
+            上次全部账户刷新成功于 {formatRelative(completeThrough)}
           </span>
         )}
       </div>
@@ -356,7 +361,7 @@ export function MailLibraryPage() {
           role="status"
           style={{ color: 'var(--amber)' }}
         >
-          <span>当前显示本机缓存；刷新失败：{error}</span>
+          <span>当前显示已有邮件；刷新未完成：{error}</span>
           <Button variant="gray" size="sm" onClick={() => void load(sinceMinutes)}>
             重试
           </Button>

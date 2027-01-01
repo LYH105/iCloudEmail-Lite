@@ -7,7 +7,7 @@ import type {
   CreatedApiKey,
   FetchedMessage,
   ImapConfigPublic,
-  LibraryMessage,
+  MailLibraryResult,
   LoginOutcome,
   MarkRule,
   MarkRuleExport,
@@ -252,7 +252,7 @@ export const api = {
   scanAllMarks: () => request<ScanResult>('/api/aliases/scan-marks', { method: 'POST' }),
   // 总邮件库: one aggregate inbox across every alias of every connected account.
   mailLibrary: (sinceMinutes = 1440, options: { signal?: AbortSignal } = {}) =>
-    request<{ messages: LibraryMessage[] }>(
+    request<MailLibraryResult>(
       `/api/aliases/mail-library?sinceMinutes=${sinceMinutes}`,
       {},
       { signal: options.signal, timeoutMs: 120_000 },

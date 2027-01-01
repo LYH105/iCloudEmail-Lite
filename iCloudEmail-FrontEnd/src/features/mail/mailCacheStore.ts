@@ -4,6 +4,7 @@ import {
   MAIL_CACHE_MAX_ENTRIES,
   MAIL_CACHE_TTL_MS,
   mailCacheStorageKey,
+  mailCompleteThrough,
   mergeMailMessages,
 } from './mailCacheLogic';
 
@@ -14,6 +15,7 @@ const DATABASE_VERSION = 2;
 export interface MailCacheEntry {
   messages: LibraryMessage[];
   loadedAt: number;
+  completeThrough: number | null;
 }
 
 interface StoredMailCacheEntry extends MailCacheEntry {
@@ -114,6 +116,7 @@ export async function readMailCache(windowMinutes: string): Promise<MailCacheEnt
         Number(windowMinutes),
       ),
       loadedAt: stored.loadedAt,
+      completeThrough: mailCompleteThrough(stored.completeThrough),
     };
     memoryCache.set(key, entry);
     return entry;

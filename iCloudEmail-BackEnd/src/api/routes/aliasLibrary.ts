@@ -23,7 +23,7 @@ export async function aliasLibraryRoutes(app: FastifyInstance): Promise<void> {
   // 总邮件库: one aggregate inbox across all aliases (default last 24h).
   app.get('/mail-library', read, async (req) => {
     const q = parse(libraryQuerySchema, req.query);
-    return { messages: await aliases.listMailLibrary(q.sinceMinutes ?? 1440) };
+    return aliases.listMailLibrary(q.sinceMinutes ?? 1440);
   });
 
   // Manual override for the automatic background sync (aliasSyncScheduler).

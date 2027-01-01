@@ -381,12 +381,21 @@ export interface LibraryMessage extends FetchedMessage {
   accountId: string;
 }
 
+export interface MailLibraryResult {
+  messages: LibraryMessage[];
+  attemptedAccounts: number;
+  failedAccounts: number;
+}
+
 /**
  * One combined inbox across every IMAP-connected account: fetch each account's
  * INBOX once (prefiltered to that account's alias addresses), then map every
  * message to the alias(es) it was addressed to. Newest first.
  */
-export async function listMailLibrary(sinceMinutes = 1440): Promise<LibraryMessage[]> {
+export async function listMailLibrary(
+  sinceMinutes = 1440,
+  fetchAccountMail = fetchCodes,
+): Promise<MailLibraryResult> {
   const db = getDb();
   const accountIds = (
     db
@@ -397,15 +406,18 @@ export async function listMailLibrary(sinceMinutes = 1440): Promise<LibraryMessa
   ).map((r) => r.id);
 
   const out: LibraryMessage[] = [];
+  let attemptedAccounts = 0;
+  let failedAccounts = 0;
   for (const accountId of accountIds) {
     const aliasRows = db
       .prepare('SELECT hme FROM aliases WHERE account_id = ? AND remote_present = 1')
       .all(accountId) as { hme: string }[];
     if (aliasRows.length === 0) continue;
     const configId = pickConfigForAccount(accountId);
-    if (!configId) continue;
+    attemptedAccounts++;
     try {
-      const messages = await fetchCodes(configId, {
+      if (!configId) throw new Error('IMAP 配置不存在');
+      const messages = await fetchAccountMail(configId, {
         sinceMinutes,
         limit: 100,
         withHeaders: true,
@@ -420,8 +432,13 @@ export async function listMailLibrary(sinceMinutes = 1440): Promise<LibraryMessa
         }
       }
     } catch (err) {
+      failedAccounts++;
       logger.warn(`[mail-library] account ${accountId}: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  return out.sort((a, b) => b.date.localeCompare(a.date));
+  return {
+    messages: out.sort((a, b) => b.date.localeCompare(a.date)),
+    attemptedAccounts,
+    failedAccounts,
+  };
 }

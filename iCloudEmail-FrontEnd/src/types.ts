@@ -131,6 +131,13 @@ export interface LibraryMessage extends FetchedMessage {
   accountId: string;
 }
 
+export interface MailLibraryResult {
+  messages: LibraryMessage[];
+  // Older backends return only messages; absence does not confirm success.
+  attemptedAccounts?: number;
+  failedAccounts?: number;
+}
+
 export interface AutoCreateLogPublic {
   id: string;
   accountId: string;
