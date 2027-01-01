@@ -23,7 +23,25 @@ interface StoredMailCacheEntry extends MailCacheEntry {
   accessedAt: number;
 }
 
+export const ACCOUNT_MAIL_REMOVED_EVENT = 'icloud-hme:account-mail-removed';
+export interface AccountMailRemoval {
+  accountId: string;
+  namespace: string;
+}
 const memoryCache = new Map<string, MailCacheEntry>();
+let cacheRevision = 0;
+// Account IDs are generated UUIDs. Keep tombstones for in-flight reads and
+// writes; a deleted account cannot legitimately reappear in this namespace.
+const removedAccounts = new Map<string, Set<string>>();
+
+export function isMailAccountRemoved(accountId: string, namespace = getApiCacheNamespace()): boolean {
+  return removedAccounts.get(namespace)?.has(accountId) ?? false;
+}
+
+export function filterRemovedAccountMail(namespace: string, messages: LibraryMessage[]): LibraryMessage[] {
+  const removed = removedAccounts.get(namespace);
+  return removed ? messages.filter((m) => !removed.has(m.accountId)) : messages;
+}
 let databasePromise: Promise<IDBDatabase> | null = null;
 
 function currentKey(windowMinutes: string): string {
@@ -71,7 +89,9 @@ export function peekMailCache(windowMinutes: string): MailCacheEntry | null {
 }
 
 export async function readMailCache(windowMinutes: string): Promise<MailCacheEntry | null> {
-  const key = currentKey(windowMinutes);
+  const namespace = getApiCacheNamespace();
+  const key = mailCacheStorageKey(namespace, windowMinutes);
+  const revision = cacheRevision;
   const memory = peekMailCache(windowMinutes);
   if (memory) return memory;
   try {
@@ -81,13 +101,18 @@ export async function readMailCache(windowMinutes: string): Promise<MailCacheEnt
       request.onsuccess = () => resolve(request.result as StoredMailCacheEntry | undefined);
       request.onerror = () => reject(request.error ?? new Error('无法读取邮件缓存'));
     });
+    if (revision !== cacheRevision) return null;
     if (!stored || !Array.isArray(stored.messages) || !Number.isFinite(stored.loadedAt)) return null;
     if (Date.now() - stored.loadedAt > MAIL_CACHE_TTL_MS) {
       await deleteStoredKey(database, key);
       return null;
     }
     const entry = {
-      messages: mergeMailMessages([], stored.messages, Number(windowMinutes)),
+      messages: mergeMailMessages(
+        [],
+        filterRemovedAccountMail(namespace, stored.messages),
+        Number(windowMinutes),
+      ),
       loadedAt: stored.loadedAt,
     };
     memoryCache.set(key, entry);
@@ -126,9 +151,11 @@ async function pruneDatabase(database: IDBDatabase): Promise<void> {
 export async function writeMailCache(windowMinutes: string, entry: MailCacheEntry): Promise<void> {
   const namespace = getApiCacheNamespace();
   const key = mailCacheStorageKey(namespace, windowMinutes);
-  memoryCache.set(key, entry);
+  const revision = cacheRevision;
+  memoryCache.set(key, { ...entry, messages: filterRemovedAccountMail(namespace, entry.messages) });
   try {
     const database = await openDatabase();
+    if (revision !== cacheRevision) return;
     await new Promise<void>((resolve, reject) => {
       const transaction = database.transaction(STORE_NAME, 'readwrite');
       transaction.objectStore(STORE_NAME).put({
@@ -137,6 +164,7 @@ export async function writeMailCache(windowMinutes: string, entry: MailCacheEntr
         windowMinutes,
         accessedAt: Date.now(),
         ...entry,
+        messages: filterRemovedAccountMail(namespace, entry.messages),
       } satisfies StoredMailCacheEntry);
       transaction.oncomplete = () => resolve();
       transaction.onerror = () => reject(transaction.error ?? new Error('无法写入邮件缓存'));
@@ -148,7 +176,46 @@ export async function writeMailCache(windowMinutes: string, entry: MailCacheEntr
   }
 }
 
+/** Remove one account from all mail windows in this backend/key namespace. */
+export async function forgetAccountMail(accountId: string, namespace: string): Promise<void> {
+  const prefix = mailCacheStorageKey(namespace, '');
+  const removed = removedAccounts.get(namespace) ?? new Set<string>();
+  removed.add(accountId);
+  removedAccounts.set(namespace, removed);
+  for (const [key, entry] of memoryCache) {
+    if (key.startsWith(prefix)) {
+      memoryCache.set(key, { ...entry, messages: entry.messages.filter((m) => m.accountId !== accountId) });
+    }
+  }
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(
+      new CustomEvent<AccountMailRemoval>(ACCOUNT_MAIL_REMOVED_EVENT, { detail: { accountId, namespace } }),
+    );
+  }
+  if (typeof indexedDB === 'undefined') return;
+  const database = await openDatabase();
+  await new Promise<void>((resolve, reject) => {
+    const transaction = database.transaction(STORE_NAME, 'readwrite');
+    const request = transaction.objectStore(STORE_NAME).openCursor();
+    request.onsuccess = () => {
+      const cursor = request.result;
+      if (!cursor) return;
+      const entry = cursor.value as StoredMailCacheEntry;
+      if (entry.namespace === namespace && Array.isArray(entry.messages)) {
+        const messages = entry.messages.filter((m) => m.accountId !== accountId);
+        if (messages.length !== entry.messages.length) cursor.update({ ...entry, messages });
+      }
+      cursor.continue();
+    };
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error ?? new Error('无法清理账户邮件缓存'));
+    transaction.onabort = () => reject(transaction.error ?? new Error('账户邮件缓存清理已中止'));
+  });
+}
+
 export async function clearMailCache(): Promise<void> {
+  cacheRevision++;
+  removedAccounts.clear();
   memoryCache.clear();
   try {
     const database = await openDatabase();

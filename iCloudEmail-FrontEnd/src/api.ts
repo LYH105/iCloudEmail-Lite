@@ -16,7 +16,7 @@ import type {
   ScanResult,
 } from './types';
 
-const BASE_URL = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? '';
+const BASE_URL = (import.meta.env?.VITE_API_BASE_URL as string | undefined) ?? '';
 const KEY_STORAGE = 'icloud-hme.apiKey';
 const DEFAULT_TIMEOUT_MS = 60_000;
 

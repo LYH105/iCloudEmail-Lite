@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
-import { ApiError, api } from '../../api';
+import { ApiError, api, getApiCacheNamespace } from '../../api';
 import type { AccountPublic, AutoCreateLogPublic } from '../../types';
 import { errorMessage, useToast } from '../../ui';
+import { forgetAccountMail } from '../mail/mailCacheStore';
 import { parseAliasBatchInput } from './accountLogic';
 
 type LoginPhase = 'credentials' | 'code';
@@ -280,11 +281,18 @@ export function useAccountsPage() {
 
   const doDelete = async () => {
     if (!confirmDel) return;
+    const namespace = getApiCacheNamespace();
+    const accountId = confirmDel.id;
     setDeleteBusy(true);
     try {
-      await api.deleteAccount(confirmDel.id);
-      toast.ok('已删除账户');
+      await api.deleteAccount(accountId);
       setConfirmDel(null);
+      try {
+        await forgetAccountMail(accountId, namespace);
+        toast.ok('已删除账户');
+      } catch {
+        toast.error('账户已删除，但本机邮件缓存清理失败');
+      }
       await refresh();
     } catch (error) {
       toast.error(errorMessage(error));
